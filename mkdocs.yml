@@ -4,6 +4,13 @@ theme:
   name: material
   palette:
     scheme: slate
+markdown_extensions:
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
 nav:
   - Data channels: index.md
+  - How the binding works: abstraction.md
   - Development logbook: logbook.md

@@ -18,4 +18,8 @@ nix develop -c cabal test --test-show-details=direct
 nix build .#checks.x86_64-linux.acceptance
 ```
 
-The development shell provides the native and Haskell dependencies. The first scaffold checks that the public signaling roles are distinct.
+The Linux test runner creates a private network namespace with a single local ICE address. The kernel routes traffic for that address through loopback. The namespace has no default route. Tests require unprivileged user namespaces and the dummy network driver.
+
+The Hspec suite exercises complete and trickled descriptions, both traffic directions, binary messages up to the negotiated maximum, FIFO delivery, backpressure, teardown races, exception cleanup and 100 connection cycles. Four senders and four event consumers share one channel pair with four RTS capabilities. Two more cases launch aiortc as an independent offerer or answerer and exchange SDP over pipes.
+
+[How the binding works](abstraction.md) describes the threads, queues and teardown order behind this contract.

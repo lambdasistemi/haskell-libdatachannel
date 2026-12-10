@@ -13,14 +13,19 @@ category: Network
 stability: experimental
 build-type: Simple
 extra-doc-files: README.md
+data-files: test/peer.py, test/network.sh
 source-repository head
   type: git
   location: https://github.com/lambdasistemi/haskell-libdatachannel.git
 
 library
   exposed-modules: Network.WebRTC.DataChannel
+  other-modules: Network.WebRTC.DataChannel.Internal.Lifetime,
+                 Network.WebRTC.DataChannel.Internal.Native
   hs-source-dirs: src
-  build-depends: base >=4.21 && <4.22, bytestring >=0.12 && <0.13
+  build-depends: base >=4.21 && <4.22, bytestring >=0.12 && <0.13,
+                 containers >=0.7 && <0.8, stm >=2.5 && <2.6
+  c-sources: cbits/hs_datachannel.c
   extra-libraries: datachannel
   default-language: GHC2021
   ghc-options: -Wall
@@ -28,6 +33,8 @@ library
 test-suite acceptance
   type: exitcode-stdio-1.0
   main-is: Main.hs
+  other-modules: Session, Paths_libdatachannel
+  autogen-modules: Paths_libdatachannel
   hs-source-dirs: test
   build-depends: base >=4.21 && <4.22, bytestring >=0.12 && <0.13,
                  libdatachannel, async >=2.2 && <2.3, hspec >=2.11 && <2.12,
