@@ -22,4 +22,4 @@ The Linux test runner creates a private network namespace with a single local IC
 
 The Hspec suite exercises complete and trickled descriptions, both traffic directions, binary messages up to the negotiated maximum, FIFO delivery, backpressure, teardown races, exception cleanup and 100 connection cycles. Four senders and four event consumers share one channel pair with four RTS capabilities. Two more cases launch aiortc as an independent offerer or answerer and exchange SDP over pipes.
 
-The public API starts with explicit failing stubs. Until native bindings are implemented, the expected result is a compiled suite whose examples fail at runtime acquisition.
+[How the binding works](abstraction.md) describes the threads, queues and teardown order behind this contract.
