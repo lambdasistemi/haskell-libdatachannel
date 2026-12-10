@@ -1,0 +1,8 @@
+name: CI
+on: [push, pull_request]
+jobs:
+  build-gate:
+    name: Build Gate
+    runs-on: nixos
+    steps:
+      - run: echo 'Repository bootstrap'
