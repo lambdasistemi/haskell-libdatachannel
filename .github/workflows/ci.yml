@@ -87,6 +87,11 @@ jobs:
           name: paolino
           authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
       - run: nix develop github:paolino/dev-assets?dir=mkdocs -c mkdocs build --strict
+      - uses: paolino/dev-assets/static-preview@main
+        if: github.event_name == 'pull_request'
+        with:
+          path: site
+          comment: "false"
       - uses: actions/upload-pages-artifact@v5
         if: github.ref == 'refs/heads/main'
         with:
