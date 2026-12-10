@@ -5,7 +5,7 @@ import Test.Hspec (describe, hspec, it, shouldNotBe)
 
 main :: IO ()
 main =
-    hspec $
-        describe "Signaling" $
-            it "distinguishes offer and answer" $
-                Offer `shouldNotBe` Answer
+    hspec
+        $ describe "Signaling"
+        $ it "distinguishes offer and answer"
+        $ Offer `shouldNotBe` Answer
