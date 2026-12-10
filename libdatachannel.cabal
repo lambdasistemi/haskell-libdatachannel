@@ -1,0 +1,36 @@
+cabal-version: 3.0
+name: libdatachannel
+version: 0.1.0.0
+synopsis: IO bindings for WebRTC data channels
+description: Peer connections, signaling events and reliable ordered binary data channels.
+license: Apache-2.0
+license-file: LICENSE
+author: Lambda Sistemi
+maintainer: maintainers via the project issue tracker
+homepage: https://github.com/lambdasistemi/haskell-libdatachannel
+bug-reports: https://github.com/lambdasistemi/haskell-libdatachannel/issues
+category: Network
+stability: experimental
+build-type: Simple
+extra-doc-files: README.md
+source-repository head
+  type: git
+  location: https://github.com/lambdasistemi/haskell-libdatachannel.git
+
+library
+  exposed-modules: Network.WebRTC.DataChannel
+  hs-source-dirs: src
+  build-depends: base >=4.21 && <4.22, bytestring >=0.12 && <0.13
+  extra-libraries: datachannel
+  default-language: GHC2021
+  ghc-options: -Wall
+
+test-suite acceptance
+  type: exitcode-stdio-1.0
+  main-is: Main.hs
+  hs-source-dirs: test
+  build-depends: base >=4.21 && <4.22, bytestring >=0.12 && <0.13,
+                 libdatachannel, async >=2.2 && <2.3, hspec >=2.11 && <2.12,
+                 process >=1.6 && <1.7
+  default-language: GHC2021
+  ghc-options: -Wall -threaded -rtsopts -with-rtsopts=-N4

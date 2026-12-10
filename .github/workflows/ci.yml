@@ -1,8 +1,111 @@
 name: CI
-on: [push, pull_request]
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 jobs:
-  build-gate:
+  gate:
     name: Build Gate
     runs-on: nixos
     steps:
-      - run: echo 'Repository bootstrap'
+      - uses: actions/checkout@v6
+      - uses: cachix/cachix-action@v17
+        with:
+          name: paolino
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+      - run: nix build .#default .#acceptance .#devShells.x86_64-linux.default --no-link
+  test:
+    name: Build and test
+    needs: gate
+    runs-on: nixos
+    steps:
+      - uses: actions/checkout@v6
+      - uses: cachix/cachix-action@v17
+        with:
+          name: paolino
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+      - run: nix build .#checks.x86_64-linux.acceptance -L
+  format:
+    name: Format
+    needs: gate
+    runs-on: nixos
+    steps:
+      - uses: actions/checkout@v6
+      - uses: cachix/cachix-action@v17
+        with:
+          name: paolino
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+      - run: nix develop -c just format-check
+  lint:
+    name: HLint
+    needs: gate
+    runs-on: nixos
+    steps:
+      - uses: actions/checkout@v6
+      - uses: cachix/cachix-action@v17
+        with:
+          name: paolino
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+      - run: nix develop -c just hlint
+  shell:
+    name: Dev shell
+    needs: gate
+    runs-on: nixos
+    steps:
+      - uses: actions/checkout@v6
+      - uses: cachix/cachix-action@v17
+        with:
+          name: paolino
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+      - run: nix develop -c cabal build
+  census:
+    name: Check census
+    needs: gate
+    runs-on: nixos
+    steps:
+      - uses: actions/checkout@v6
+      - uses: cachix/cachix-action@v17
+        with:
+          name: paolino
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+      - run: |
+          test "$(nix eval --json .#checks.x86_64-linux --apply builtins.attrNames)" = '["acceptance"]'
+          grep -Fx '      - run: nix build .#checks.x86_64-linux.acceptance -L' .github/workflows/ci.yml
+  docs:
+    name: Docs build
+    needs: gate
+    runs-on: nixos
+    steps:
+      - uses: actions/checkout@v6
+      - uses: cachix/cachix-action@v17
+        with:
+          name: paolino
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+      - run: nix develop github:paolino/dev-assets?dir=mkdocs -c mkdocs build --strict
+      - uses: paolino/dev-assets/static-preview@main
+        if: github.event_name == 'pull_request'
+        with:
+          path: site
+          comment: "false"
+      - uses: actions/upload-pages-artifact@v5
+        if: github.ref == 'refs/heads/main'
+        with:
+          path: site
+  pages:
+    needs: docs
+    if: github.ref == 'refs/heads/main'
+    runs-on: nixos
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    permissions:
+      pages: write
+      id-token: write
+    steps:
+      - uses: actions/deploy-pages@v5
+        id: deploy

@@ -1,0 +1,9 @@
+site_name: Haskell libdatachannel
+site_url: https://lambdasistemi.github.io/haskell-libdatachannel/
+theme:
+  name: material
+  palette:
+    scheme: slate
+nav:
+  - Data channels: index.md
+  - Development logbook: logbook.md
