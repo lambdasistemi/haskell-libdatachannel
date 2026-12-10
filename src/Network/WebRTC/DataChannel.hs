@@ -32,7 +32,8 @@ How it works:
 * Closing a handle first waits until no other operation is using it, then
   resets every native callback to @NULL@ (libdatachannel waits for a running
   callback before replacing it), deletes the native object, and only then
-  frees the callback entry points.
+  frees the callback entry points (except one state callback per runtime,
+  which is never freed; see 'closePeer').
 -}
 module Network.WebRTC.DataChannel (
     Runtime,
@@ -83,7 +84,6 @@ import Control.Concurrent.STM (
     readTBQueue,
     readTVar,
     readTVarIO,
-    registerDelay,
     stateTVar,
     swapTVar,
     writeTBQueue,
@@ -127,10 +127,14 @@ import Network.WebRTC.DataChannel.Internal.Lifetime (
  )
 import Network.WebRTC.DataChannel.Internal.Native
 
--- | Runtime lifetime. Close all of its children before final native cleanup.
+-- | Runtime lifetime. Owns its peers and closes them when it closes.
 data Runtime = Runtime
     { runtimeLifetime :: Lifetime
     , runtimePeers :: TVar (IntMap Peer)
+    , runtimeOnState :: FunPtr EnumCallback
+    {- ^ State callback shared by the runtime's peers, routed by peer id.
+    Never freed: see 'closePeer'.
+    -}
     }
 
 -- | Peer connection owned by a runtime.
@@ -141,8 +145,6 @@ data Peer = Peer
     , peerEvents :: TBQueue PeerSignal
     , peerChannels :: TVar (IntMap Channel)
     , peerUnclaimed :: TVar IntSet
-    , peerClosedSeen :: TVar Bool
-    , peerWatched :: TVar Bool
     , peerCallbacks :: PeerCallbacks
     }
 
@@ -211,7 +213,6 @@ data PeerSignal
 data PeerCallbacks = PeerCallbacks
     { onDescription :: FunPtr PairCallback
     , onCandidate :: FunPtr PairCallback
-    , onState :: FunPtr EnumCallback
     , onGathering :: FunPtr EnumCallback
     , onChannel :: FunPtr EnumCallback
     }
@@ -242,15 +243,9 @@ peerQueueBound = 1024
 errorQueueBound :: (Num a) => a
 errorQueueBound = 16
 
-{- | How long a closing peer waits for libdatachannel to report the closed
-state through the state callback, in microseconds.
--}
-closeConfirmationTimeout :: Int
-closeConfirmationTimeout = 10000000
-
 -- Runtime
 
--- | Bracket native logging and cleanup. The scope owns all peers. Application exceptions release the scope.
+-- | Bracket native logging and the peers opened in the scope. The scope owns all peers. Application exceptions release the scope. See 'closeRuntime' for what is released.
 withRuntime :: LogLevel -> (Runtime -> IO a) -> IO a
 withRuntime level = bracket (openRuntime level) closeRuntime
 
@@ -261,7 +256,13 @@ openRuntime level = do
         $ userError
             "Network.WebRTC.DataChannel: the threaded RTS is required (link with -threaded)"
     c_rtcInitLogger (logLevelCode level) nullFunPtr
-    Runtime <$> newLifetime <*> newTVarIO IntMap.empty
+    peers <- newTVarIO IntMap.empty
+    onState <- wrapEnumCallback $ \pc code _ -> nativeCallback $ atomically $ do
+        peer <- IntMap.lookup (fromIntegral pc) <$> readTVar peers
+        forM_ ((,) <$> peer <*> connectionState code) $ \(p, s) ->
+            offer (peerEvents p) (SignalState s)
+    lifetime <- newLifetime
+    pure Runtime{runtimeLifetime = lifetime, runtimePeers = peers, runtimeOnState = onState}
 
 logLevelCode :: LogLevel -> CInt
 logLevelCode = \case
@@ -272,12 +273,21 @@ logLevelCode = \case
     Debug -> 5
     Verbose -> 6
 
--- | Close the runtime and children, quiescing callbacks before releasing storage. Repeated close succeeds.
+{- | Close the runtime and children, quiescing callbacks before releasing storage. Repeated close succeeds.
+
+Every peer and channel the runtime still owns is closed and its native
+object deleted. libdatachannel's process-wide state (its thread pool and
+the SCTP stack) is deliberately left initialised and is reused by the next
+runtime: @rtcCleanup@ is not called. With libdatachannel 0.24.1, after a
+peer connection whose association the remote side shut down,
+@rtcCleanup@ can wait forever for an SCTP socket that is never released,
+while holding the lock every later native call needs; a process that opens
+another runtime would then hang.
+-}
 closeRuntime :: Runtime -> IO ()
 closeRuntime rt = closeOnce (runtimeLifetime rt) $ collectFailures $ \attempt -> do
     peers <- readTVarIO (runtimePeers rt)
     mapM_ (attempt . closePeer) (IntMap.elems peers)
-    c_rtcCleanup
 
 -- Peers
 
@@ -291,14 +301,12 @@ openPeer rt servers = using (HandleClosed "withPeer") (runtimeLifetime rt) $ do
     events <- newTBQueueIO peerQueueBound
     channels <- newTVarIO IntMap.empty
     unclaimed <- newTVarIO IntSet.empty
-    closedSeen <- newTVarIO False
-    watched <- newTVarIO False
-    callbacks <- newPeerCallbacks events unclaimed closedSeen
+    callbacks <- newPeerCallbacks events unclaimed
     pid <-
         withMany withUtf8 servers (\cs -> withArrayLen cs $ \n p -> c_createPeerConnection p (fromIntegral n))
-            `onException` freePeerCallbacks False callbacks
+            `onException` freePeerCallbacks callbacks
     when (pid < 0) $ do
-        freePeerCallbacks False callbacks
+        freePeerCallbacks callbacks
         throwIO $ NativeError "rtcCreatePeerConnection" (fromIntegral pid)
     let peer =
             Peer
@@ -308,15 +316,12 @@ openPeer rt servers = using (HandleClosed "withPeer") (runtimeLifetime rt) $ do
                 , peerEvents = events
                 , peerChannels = channels
                 , peerUnclaimed = unclaimed
-                , peerClosedSeen = closedSeen
-                , peerWatched = watched
                 , peerCallbacks = callbacks
                 }
     atomically $ modifyTVar' (runtimePeers rt) (IntMap.insert (fromIntegral pid) peer)
     flip onException (closePeer peer) $ do
         native "rtcSetStateChangeCallback" $
-            c_rtcSetStateChangeCallback pid (onState callbacks)
-        atomically $ writeTVar watched True
+            c_rtcSetStateChangeCallback pid (runtimeOnState rt)
         native "rtcSetLocalDescriptionCallback" $
             c_rtcSetLocalDescriptionCallback pid (onDescription callbacks)
         native "rtcSetLocalCandidateCallback" $
@@ -327,8 +332,8 @@ openPeer rt servers = using (HandleClosed "withPeer") (runtimeLifetime rt) $ do
             c_rtcSetDataChannelCallback pid (onChannel callbacks)
     pure peer
 
-newPeerCallbacks :: TBQueue PeerSignal -> TVar IntSet -> TVar Bool -> IO PeerCallbacks
-newPeerCallbacks events unclaimed closedSeen =
+newPeerCallbacks :: TBQueue PeerSignal -> TVar IntSet -> IO PeerCallbacks
+newPeerCallbacks events unclaimed =
     PeerCallbacks
         <$> wrapPairCallback
             ( \_ sdp kind _ -> nativeCallback $ do
@@ -339,11 +344,6 @@ newPeerCallbacks events unclaimed closedSeen =
             ( \_ cand mid _ -> nativeCallback $ do
                 signal <- SignalCandidate <$> BS.packCString cand <*> BS.packCString mid
                 atomically $ offer events signal
-            )
-        <*> wrapEnumCallback
-            ( \_ code _ -> nativeCallback $ atomically $ do
-                forM_ (connectionState code) $ offer events . SignalState
-                when (connectionState code == Just Closed) $ writeTVar closedSeen True
             )
         <*> wrapEnumCallback
             ( \_ code _ ->
@@ -358,11 +358,10 @@ newPeerCallbacks events unclaimed closedSeen =
                 offer events $ SignalIncoming dc
             )
 
-freePeerCallbacks :: Bool -> PeerCallbacks -> IO ()
-freePeerCallbacks retainState cbs = do
+freePeerCallbacks :: PeerCallbacks -> IO ()
+freePeerCallbacks cbs = do
     freeHaskellFunPtr (onDescription cbs)
     freeHaskellFunPtr (onCandidate cbs)
-    unless retainState $ freeHaskellFunPtr (onState cbs)
     freeHaskellFunPtr (onGathering cbs)
     freeHaskellFunPtr (onChannel cbs)
 
@@ -385,14 +384,20 @@ gatheringState = \case
 
 {- | Close the peer and its channels. Wait for callback quiescence. Repeated close succeeds.
 
-Teardown order: reset every peer callback except the state callback; close
-the peer's channels, including incoming channels not yet delivered by
-'nextPeerEvent'; close the native peer and wait (at most ten seconds) for its
-closed state to reach the state callback, because libdatachannel invokes
-that last callback after detaching it from the peer; delete the native peer;
-free the callback entry points. If the closed state is never reported, the
-state callback's entry point is kept allocated rather than risk a native
-thread entering freed code.
+Teardown order: reset every peer callback to @NULL@ (each reset waits for a
+running callback); close the peer's channels, including incoming channels
+not yet delivered by 'nextPeerEvent'; delete the native peer, which closes
+it at once (the SCTP association is aborted); free the peer's callback
+entry points.
+
+The state callback is the one entry point not owned by the peer. When a
+peer reaches the closed state, libdatachannel detaches the state callback
+and calls it once more without the lock that a reset waits for, so no reset
+can prove that call has returned. The state callback is therefore one entry
+point per runtime, routed by peer id, and is never freed. Waiting for that
+last call instead would require closing the peer gracefully before deleting
+it, and graceful SCTP shutdown in libdatachannel 0.24.1 occasionally leaves
+a socket that usrsctp never frees.
 -}
 closePeer :: Peer -> IO ()
 closePeer peer = closeOnce (peerLifetime peer) $ collectFailures $ \attempt -> do
@@ -400,7 +405,9 @@ closePeer peer = closeOnce (peerLifetime peer) $ collectFailures $ \attempt -> d
     fenced <-
         allSucceed
             attempt
-            [ native "rtcSetLocalDescriptionCallback" $
+            [ native "rtcSetStateChangeCallback" $
+                c_rtcSetStateChangeCallback pid nullFunPtr
+            , native "rtcSetLocalDescriptionCallback" $
                 c_rtcSetLocalDescriptionCallback pid nullFunPtr
             , native "rtcSetLocalCandidateCallback" $
                 c_rtcSetLocalCandidateCallback pid nullFunPtr
@@ -413,11 +420,8 @@ closePeer peer = closeOnce (peerLifetime peer) $ collectFailures $ \attempt -> d
     mapM_ (attempt . closeChannel) (IntMap.elems children)
     orphans <- atomically $ swapTVar (peerUnclaimed peer) IntSet.empty
     mapM_ (attempt . discardChannel . fromIntegral) (IntSet.toList orphans)
-    attempt $ native "rtcClosePeerConnection" $ c_rtcClosePeerConnection pid
-    watched <- readTVarIO (peerWatched peer)
-    confirmed <- if watched then awaitFlag (peerClosedSeen peer) else pure True
     attempt $ native "rtcDeletePeerConnection" $ c_rtcDeletePeerConnection pid
-    when fenced $ freePeerCallbacks (not confirmed) (peerCallbacks peer)
+    when fenced $ freePeerCallbacks (peerCallbacks peer)
     atomically
         $ modifyTVar' (runtimePeers (peerRuntime peer))
         $ IntMap.delete (fromIntegral pid)
@@ -713,14 +717,6 @@ takeFlag :: TVar Bool -> STM ()
 takeFlag flag = do
     readTVar flag >>= check
     writeTVar flag False
-
--- | Wait for a flag, at most 'closeConfirmationTimeout'. True if it was raised.
-awaitFlag :: TVar Bool -> IO Bool
-awaitFlag flag = do
-    timer <- registerDelay closeConfirmationTimeout
-    atomically $
-        (True <$ (readTVar flag >>= check))
-            `orElse` (False <$ (readTVar timer >>= check))
 
 -- | Raise 'NativeError' for a negative return code.
 checked :: String -> CInt -> IO CInt

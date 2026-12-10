@@ -14,7 +14,15 @@
       pkgs = import nixpkgs {
         inherit system;
         overlays = [ haskellNix.overlay (final: prev: {
-          datachannel = final.callPackage (rtcPkgs + "/pkgs/by-name/li/libdatachannel/package.nix") {};
+          # libjuice, upstream's default ICE backend, instead of nixpkgs' libnice:
+          # with libnice a packet arriving while a peer is torn down can make
+          # libnice pass a freed (NULL) receive buffer to libdatachannel
+          # (docs/abstraction.md, "Native dependency").
+          libjuice = final.callPackage (rtcPkgs + "/pkgs/by-name/li/libjuice/package.nix") {};
+          datachannel = (final.callPackage (rtcPkgs + "/pkgs/by-name/li/libdatachannel/package.nix") {}).overrideAttrs (old: {
+            buildInputs = final.lib.remove final.libnice old.buildInputs ++ [ final.libjuice ];
+            cmakeFlags = final.lib.remove "-DUSE_NICE=ON" old.cmakeFlags ++ [ "-DUSE_NICE=OFF" ];
+          });
         }) ];
       };
       python = rtc.python3.withPackages (ps: [ ps.aiortc ]);

@@ -53,12 +53,22 @@ Every negative return code raises `NativeError` with the C function name and the
 
 The peer configuration is filled by a small C function (`cbits/hs_datachannel.c`) so the binding does not depend on the layout of `rtcConfiguration`. It sets the ICE servers and disables automatic negotiation; everything else keeps libdatachannel's default.
 
+## Native dependency
+
+The flake builds libdatachannel 0.24.1 from the pinned nixpkgs recipe, with one change: it uses libjuice, upstream's default ICE backend, instead of libnice. With the libnice backend, a packet arriving while a peer is being torn down can crash the process: libdatachannel removes the ICE stream from a teardown thread, which frees the receive buffer of libnice's component, while libnice's main-loop thread has already released its lock and is about to hand that buffer to libdatachannel's receive callback. The crash was observed once in about 7700 connect, send, close cycles (a NULL source pointer in `memmove`, under `IceTransport::RecvCallback`, called from `nice_component_emit_io_callback`); no binding code is on that stack.
+
+With libjuice, two peers in one process usually finish ICE within milliseconds but complete the DTLS handshake one second later: the first handshake flight is lost and resent on the one-second retransmission timer. The 100-cycle acceptance test therefore takes about 100 seconds (about 9 seconds with libnice).
+
+The binding itself does not depend on the backend; a system libdatachannel built with libnice links and passes the suite, with the rare crash above.
+
 ## Teardown order
 
-Freeing a callback entry point while a native thread is still inside it would crash the process. The binding releases callback storage only after libdatachannel can no longer call it. Two facts of libdatachannel make this possible:
+Freeing a callback entry point while a native thread is still inside it would crash the process. The binding releases callback storage only after libdatachannel can no longer call it. Two facts of libdatachannel 0.24.1 decide how:
 
 - Replacing a callback (here, with `NULL`) waits for a running call of that callback to return, and later events find no callback.
 - The state-change callback is the exception: when a peer reaches the closed state, libdatachannel detaches that callback from the peer and calls it once more, so replacing it does not wait for that last call.
+
+The state callback is therefore not owned by a peer. Each runtime creates one state-callback entry point, shared by all its peers and routed by peer identifier through the runtime's table of open peers; it is never freed. Every other entry point belongs to one peer or one channel and is freed when that handle closes.
 
 Closing a channel:
 
@@ -73,23 +83,19 @@ Closing a peer:
 sequenceDiagram
     participant H as closePeer (Haskell thread)
     participant C as libdatachannel
-    participant S as state callback (native thread)
-    H->>C: set description, candidate, gathering, new-channel callbacks to NULL
+    H->>C: set state, description, candidate, gathering, new-channel callbacks to NULL
     Note over H,C: each reset waits for a running call
     H->>H: close every channel of the peer, and incoming channels never delivered
-    H->>C: rtcClosePeerConnection
-    C-->>S: state Closed (last call, detached from the peer)
-    S->>H: raise the closed flag
-    H->>H: wait for the flag (at most 10 seconds)
-    H->>C: rtcDeletePeerConnection
-    H->>H: free the five callback entry points
+    H->>C: rtcDeletePeerConnection (closes at once; the SCTP association is aborted)
+    H->>H: free the four peer-owned callback entry points
+    H->>H: remove the peer from the runtime's table
 ```
 
-If the closed state is not reported within ten seconds, the state callback's entry point is kept allocated instead of freed: a small leak is preferred to a native thread entering freed code. In the test suite the confirmation arrives well within the bound (the 100-cycle test takes about nine seconds in total).
+If resetting a callback fails, that handle's entry points are kept instead of freed, and the failure is raised once the rest of the teardown has run.
 
-If resetting a callback fails, that handle's entry points are kept for the same reason, and the failure is raised once the rest of the teardown has run.
+The peer is deleted directly rather than closed gracefully first. A graceful close (`rtcClosePeerConnection`, wait for the closed state, then delete) would let the binding own the state callback per peer, but with libdatachannel 0.24.1 a graceful SCTP shutdown occasionally leaves a usrsctp socket that is never freed. A plain C program, `test/native/cleanup-cycles.c`, shows it without the binding: 100 connect, send, close cycles per runtime, closing each peer gracefully, leave such a socket in about one runtime in seven; deleting peers directly left none in 40 runtimes. The leftover socket has two consequences: `rtcCleanup` never finishes (and keeps the lock every later native call needs), and a later SCTP transport allocated at the same address fails to bind.
 
-Closing the runtime closes every peer it still owns and then calls `rtcCleanup`, which waits for libdatachannel's threads to finish. `rtcCleanup` is process-wide, so one runtime should be open at a time.
+Closing the runtime closes every peer it still owns. It does not call `rtcCleanup`: libdatachannel's thread pool and SCTP stack stay initialised until the process exits and are reused by the next runtime. A remote peer can still shut an association down gracefully, and if that leaves a socket behind, `rtcCleanup` would hang the next runtime of the process.
 
 ## What is not covered
 

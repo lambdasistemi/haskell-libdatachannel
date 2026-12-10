@@ -30,11 +30,9 @@ module Network.WebRTC.DataChannel.Internal.Native (
 
     -- * Runtime
     c_rtcInitLogger,
-    c_rtcCleanup,
 
     -- * Peer connections
     c_createPeerConnection,
-    c_rtcClosePeerConnection,
     c_rtcDeletePeerConnection,
     c_rtcSetLocalDescriptionCallback,
     c_rtcSetLocalCandidateCallback,
@@ -112,17 +110,9 @@ foreign import ccall "wrapper"
 foreign import ccall safe "rtcInitLogger"
     c_rtcInitLogger :: CInt -> FunPtr (CInt -> CString -> IO ()) -> IO ()
 
--- | @rtcCleanup@: wait for every native thread to finish.
-foreign import capi safe "rtc/rtc.h rtcCleanup"
-    c_rtcCleanup :: IO ()
-
 -- | @rtcCreatePeerConnection@ through the configuration shim.
 foreign import ccall safe "hs_rtc_create_peer_connection"
     c_createPeerConnection :: Ptr CString -> CInt -> IO CInt
-
--- | @rtcClosePeerConnection@.
-foreign import capi safe "rtc/rtc.h rtcClosePeerConnection"
-    c_rtcClosePeerConnection :: CInt -> IO CInt
 
 -- | @rtcDeletePeerConnection@.
 foreign import capi safe "rtc/rtc.h rtcDeletePeerConnection"
